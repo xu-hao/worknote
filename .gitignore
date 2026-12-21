@@ -1,5 +1,5 @@
-# worknote keeps no runtime state in the repo — notes, stamps, and the
-# per-session counter all live under ~/.claude/worknote/. Just editor/OS cruft:
+# worknote keeps no runtime state in the repo — notes, per-session state, and
+# locks all live under ~/.claude/worknote/. Just editor/OS cruft:
 .DS_Store
 *.swp
 *~

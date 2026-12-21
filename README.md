@@ -26,6 +26,7 @@ The status line script does two jobs on each render:
 Design properties:
 
 - **Per-session** — the note is keyed by `session_id` (`~/.claude/worknote/notes/<id>.md`), so several Claude Code sessions running at once never share or clobber each other's note.
+- **Incremental & bounded** — `statusline.sh` tracks each transcript's inode and byte offset (`<id>.state`) so idle redraws do an O(1) `stat` check, appends scan only newly completed lines (holding back partial trailing lines via bounded backward lookback), truncations or file replacements reset cleanly, and a per-session lock (`<id>.lock`) prevents overlapping `generate.sh` runs. Both `statusline.sh` backward scans and `generate.sh` tail extraction expand in doubling chunks capped at 32 MiB by default via `WORKNOTE_MAX_SCAN_BYTES` instead of streaming multi-gigabyte files from byte 0. Both scripts parse JSONL line-by-line (`jq -Rr 'fromjson? | ...'`) so a malformed line cannot drop subsequent messages.
 - **No timers** — regeneration triggers on a *new message*, not a clock. Idle redraws and tool activity cost **zero** tokens.
 - **Non-blocking** — the Haiku call runs detached, so it never delays your turn.
 - **Two cadences, one stable, one live** — the big-picture line is held steady; the detail line tracks recent activity.
@@ -62,6 +63,14 @@ Edit the scripts **in your clone**, then re-run `./install.sh` to redeploy — `
 ```
 
 Removes `~/.claude/worknote/` and the `statusLine` entry (only if it still points at worknote). The rest of your settings are left untouched.
+
+## Testing
+
+```sh
+bash tests/test_worknote.sh
+```
+
+Runs the behavioral test suite inside a temporary `HOME` directory with a fake `claude` stub on `PATH` (it does not touch `~/.claude`). It covers idle redraws, tool-only appends, partial trailing lines (including cold start mid-write and exact chunk boundaries), truncation and inode replacement, concurrent overlapping calls and stale-lock recovery, `WORKNOTE_MAX_SCAN_BYTES` bounding in both scripts, malformed JSONL recovery, exact multi-tier extraction in `generate.sh` (including mid-line seeks and large lines), and latency on an 80 MiB synthetic transcript.
 
 ## Notes
 
