@@ -59,7 +59,13 @@ else
 fi
 
 # ---- incremental transcript helpers (Linux GNU + macOS BSD, bash 3.2+) ---
-JQ_HAS_TEXT='select(.type=="user" or .type=="assistant")
+MAX_SCAN_BYTES="${WORKNOTE_MAX_SCAN_BYTES:-33554432}"  # 32 MiB bounded cap
+case "$MAX_SCAN_BYTES" in (""|*[!0-9]*) MAX_SCAN_BYTES=33554432;; esac
+[ "$MAX_SCAN_BYTES" -lt 262144 ] && MAX_SCAN_BYTES=262144
+
+# Parse JSONL line-by-line so one malformed line cannot abort the rest of the slice.
+JQ_HAS_TEXT='fromjson?
+  | select((type)=="object" and (.type=="user" or .type=="assistant"))
   | (.message.content) as $c
   | (((($c|type)=="string") and (($c|length)>0))
      or ((($c|type)=="array") and (([ $c[] | select(.type=="text") ]|length)>0)))
@@ -74,6 +80,13 @@ file_mtime() {
   stat -c '%Y' "$1" 2>/dev/null || stat -f '%m' "$1" 2>/dev/null
 }
 
+is_newline_at() {
+  # Return 0 if 1-indexed byte $2 of file $1 is LF (0x0a).
+  local hex
+  hex=$(tail -c +"$2" "$1" 2>/dev/null | head -c 1 | od -An -tx1 | tr -d '[:space:]')
+  [ "$hex" = "0a" ]
+}
+
 write_state() {
   local state="$1" ino="$2" off="$3"
   local tmp="$NOTES/.${sid}.state.$$"
@@ -86,45 +99,66 @@ write_state() {
 
 find_scan_end() {
   # Return the byte offset immediately after the last complete newline in
-  # [prev_off, cur_size), avoiding mid-write partial trailing lines.
+  # [prev_off, cur_size), scanning backward in bounded chunks so cold starts
+  # on multi-GB files ending mid-write never stream from byte 0.
   local file="$1" prev_off="$2" cur_size="$3"
   if [ "$cur_size" -le "$prev_off" ]; then
     printf '%s' "$prev_off"
     return 0
   fi
-  local delta=$((cur_size - prev_off))
-  local last_byte
-  last_byte=$(tail -c +"$cur_size" "$file" 2>/dev/null | head -c 1 | od -An -tx1 | tr -d ' \n')
-  if [ "$last_byte" = "0a" ]; then
+  if is_newline_at "$file" "$cur_size"; then
     printf '%s' "$cur_size"
     return 0
   fi
-  local partial_len
-  partial_len=$(tail -c +"$((prev_off + 1))" "$file" 2>/dev/null | head -c "$delta" | tail -n 1 | wc -c | tr -d ' ')
-  case "$partial_len" in (""|*[!0-9]*) partial_len="$delta";; esac
-  if [ "$partial_len" -ge "$delta" ]; then
-    printf '%s' "$prev_off"
-  else
-    printf '%s' "$((cur_size - partial_len))"
+  local floor="$prev_off"
+  if [ $((cur_size - floor)) -gt "$MAX_SCAN_BYTES" ]; then
+    floor=$((cur_size - MAX_SCAN_BYTES))
   fi
+  local end="$cur_size" trailing=0 chunk=65536
+  local remaining step start slice_len partial_len
+  while [ "$end" -gt "$floor" ]; do
+    if [ "$trailing" -gt 0 ] && is_newline_at "$file" "$end"; then
+      printf '%s' "$((cur_size - trailing))"
+      return 0
+    fi
+    remaining=$((end - floor))
+    step="$chunk"
+    [ "$step" -gt "$remaining" ] && step="$remaining"
+    start=$((end - step))
+    slice_len=$((end - start))
+    partial_len=$(tail -c +"$((start + 1))" "$file" 2>/dev/null | head -c "$slice_len" | tail -n 1 | wc -c | tr -d ' ')
+    case "$partial_len" in (""|*[!0-9]*) partial_len="$slice_len";; esac
+    if [ "$partial_len" -lt "$slice_len" ]; then
+      printf '%s' "$((cur_size - trailing - partial_len))"
+      return 0
+    fi
+    trailing=$((trailing + slice_len))
+    end="$start"
+    chunk=$((chunk * 2))
+  done
+  printf '%s' "$prev_off"
 }
 
 has_new_message() {
   # Return 0 if [floor, scan_end) contains any user/assistant text message.
-  # Scans normal deltas directly and large deltas backwards in doubling chunks
-  # so even cold starts on multi-GB files stop at the recent tail window.
+  # Scans normal deltas directly and large deltas backwards in doubling chunks,
+  # bounded by WORKNOTE_MAX_SCAN_BYTES so cold starts or huge tool-only tails
+  # never scan gigabytes back to byte 0.
   local file="$1" floor="$2" scan_end="$3"
   local range_len=$((scan_end - floor))
   [ "$range_len" -le 0 ] && return 1
   if [ "$range_len" -le 262144 ]; then
     tail -c +"$((floor + 1))" "$file" 2>/dev/null | head -c "$range_len" \
-      | jq -r "$JQ_HAS_TEXT" 2>/dev/null | grep -q .
+      | jq -Rr "$JQ_HAS_TEXT" 2>/dev/null | grep -q .
     return $?
   fi
-  local end="$scan_end" chunk=262144
-  local start slice_len aligned first_len read_len
-  while [ "$end" -gt "$floor" ]; do
-    start=$((end - chunk))
+  local end="$scan_end" chunk=262144 scanned=0
+  local remaining step start slice_len aligned first_len read_len
+  while [ "$end" -gt "$floor" ] && [ "$scanned" -lt "$MAX_SCAN_BYTES" ]; do
+    remaining=$((MAX_SCAN_BYTES - scanned))
+    step="$chunk"
+    [ "$step" -gt "$remaining" ] && step="$remaining"
+    start=$((end - step))
     [ "$start" -lt "$floor" ] && start="$floor"
     slice_len=$((end - start))
     aligned="$start"
@@ -132,6 +166,9 @@ has_new_message() {
       first_len=$(tail -c +"$((start + 1))" "$file" 2>/dev/null | head -c "$slice_len" | head -n 1 | wc -c | tr -d ' ')
       case "$first_len" in (""|*[!0-9]*) first_len="$slice_len";; esac
       if [ "$first_len" -ge "$slice_len" ]; then
+        if [ "$step" -ge "$remaining" ]; then
+          break
+        fi
         chunk=$((chunk * 2))
         continue
       fi
@@ -139,9 +176,10 @@ has_new_message() {
     fi
     read_len=$((end - aligned))
     if tail -c +"$((aligned + 1))" "$file" 2>/dev/null | head -c "$read_len" \
-       | jq -r "$JQ_HAS_TEXT" 2>/dev/null | grep -q .; then
+       | jq -Rr "$JQ_HAS_TEXT" 2>/dev/null | grep -q .; then
       return 0
     fi
+    scanned=$((scanned + read_len))
     end="$aligned"
     chunk=$((chunk * 2))
   done

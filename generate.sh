@@ -58,22 +58,24 @@ file_size() {
   stat -L -c '%s' "$1" 2>/dev/null || stat -L -f '%z' "$1" 2>/dev/null
 }
 
-JQ_EXTRACT='select(.type=="user" or .type=="assistant")
+# Parse JSONL line-by-line so one malformed line cannot drop subsequent recent turns.
+JQ_EXTRACT='fromjson?
+  | select((type)=="object" and (.type=="user" or .type=="assistant"))
   | (.message.content) as $c
   | (if ($c|type)=="array" then ($c|map(select(.type=="text")|.text)|join(" ")) else ($c|tostring) end) as $t
   | ($t|gsub("^[[:space:]]+|[[:space:]]+$";"")) as $t
   | select(($t|length)>0)
   | "\(.message.role): \($t)"'
 
-extract() { # $1=maxmsgs $2=maxchars
+extract() ( # $1=maxmsgs $2=maxchars (explicit subshell isolates local EXIT trap)
   local maxmsgs="$1" maxchars="$2"
   local fsize
   fsize=$(file_size "$transcript")
-  case "$fsize" in (""|*[!0-9]*) return 0;; esac
-  [ "$fsize" -eq 0 ] && return 0
+  case "$fsize" in (""|*[!0-9]*) exit 0;; esac
+  [ "$fsize" -eq 0 ] && exit 0
 
   local workdir
-  workdir=$(mktemp -d "${TMPDIR:-/tmp}/worknote-ext.XXXXXX") || return 0
+  workdir=$(mktemp -d "${TMPDIR:-/tmp}/worknote-ext.XXXXXX") || exit 0
   trap 'rm -rf "$workdir"' EXIT
 
   local end="$fsize" chunk=262144 scanned=0 total_lines=0 nchunks=0
@@ -105,7 +107,7 @@ extract() { # $1=maxmsgs $2=maxchars
     nchunks=$((nchunks + 1))
     out_file="$workdir/$nchunks"
     tail -c +"$((aligned + 1))" "$transcript" 2>/dev/null | head -c "$read_len" \
-      | jq -r "$JQ_EXTRACT" 2>/dev/null > "$out_file"
+      | jq -Rr "$JQ_EXTRACT" 2>/dev/null > "$out_file"
     lc=$(wc -l < "$out_file" | tr -d ' ')
     case "$lc" in (""|*[!0-9]*) lc=0;; esac
     total_lines=$((total_lines + lc))
@@ -121,9 +123,7 @@ extract() { # $1=maxmsgs $2=maxchars
       i=$((i - 1))
     done | tail -n "$maxmsgs" | tail -c "$maxchars"
   fi
-  rm -rf "$workdir"
-  trap - EXIT
-}
+)
 
 build_prompt() { # $1=convo  $2=allow_more(1/0)
   local more="" bigblock

@@ -73,7 +73,7 @@ if [ -n "\$log" ]; then
           printf 'FILE %s %s\n' "\$sz" "\$a" >> "\$log"
         fi
         ;;
-      *'select(.type=="user" or .type=="assistant")'*)
+      *'select((type)=="object" and (.type=="user" or .type=="assistant"))'*)
         printf 'PREDICATE\n' >> "\$log"
         ;;
     esac
@@ -83,6 +83,18 @@ if [ -n "\$log" ]; then
     cat > "\$tmp_in"
     sz=\$(wc -c < "\$tmp_in" | tr -d ' ')
     printf 'STDIN %s\n' "\$sz" >> "\$log"
+    for a in "\$@"; do
+      case "\$a" in
+        *'| "x"'*)
+          printf 'PREDICATE_BYTES %s\n' "\$sz" >> "\$log"
+          break
+          ;;
+        *'message.role):'*)
+          printf 'EXTRACT_BYTES %s\n' "\$sz" >> "\$log"
+          break
+          ;;
+      esac
+    done
     "$REAL_JQ" "\$@" < "\$tmp_in"
     rc=\$?
     rm -f "\$tmp_in"
@@ -698,6 +710,252 @@ PY
   fi
 }
 
+# ---------------------------------------------------------------------------
+# Test 8: statusline.sh respects WORKNOTE_MAX_SCAN_BYTES on tool-only tail
+# ---------------------------------------------------------------------------
+test_statusline_max_scan_bytes_bounded() {
+  local sid="s_cap" tr="$WORK/cap.jsonl" clog="$LOG_DIR/cap" jqlog="$LOG_DIR/cap.jq"
+  mkdir -p "$clog"
+
+  # Place a valid text message at byte 0, followed by 5 MiB of tool_result lines.
+  python3 - "$tr" <<'PY'
+import json, sys
+pad = json.dumps({
+    "type": "user",
+    "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_cap", "content": "c" * 900}]}
+}) + "\n"
+with open(sys.argv[1], "w") as f:
+    f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "ancient message before 5 MiB of tools"}}) + "\n")
+    block = pad * 128
+    written = 0
+    while written < 5 * 1024 * 1024:
+        f.write(block)
+        written += len(block)
+PY
+
+  local fsize pred_bytes state_off
+  fsize=$(wc -c < "$tr" | tr -d ' ')
+  : > "$jqlog"
+  WORKNOTE_MAX_SCAN_BYTES=524288 \
+    PATH="$SPY_BIN:$FAKE_BIN:$BASE_PATH" WORKNOTE_CLAUDE_LOG_DIR="$clog" \
+    WORKNOTE_JQ_LOG="$jqlog" WORKNOTE_JQ_CAPTURE_STDIN=1 \
+    bash "$STATUSLINE" <<< "$(status_json "$sid" "$tr")" >/dev/null
+  sleep 0.15
+
+  pred_bytes=$(awk '$1=="PREDICATE_BYTES"{s+=$2} END{print s+0}' "$jqlog")
+  state_off=$(awk '{print $2}' "$NOTES/${sid}.state" 2>/dev/null || echo "missing")
+  if [ "$(claude_count "$clog")" -ne 0 ]; then
+    fail "statusline_cap: scanned past WORKNOTE_MAX_SCAN_BYTES to trigger on old message (count=$(claude_count "$clog"))"
+    return
+  fi
+  if [ "$pred_bytes" -gt 524288 ] || [ "$pred_bytes" -eq 0 ]; then
+    fail "statusline_cap: expected 0 < predicate bytes <= 524288, got $pred_bytes"
+    return
+  fi
+  if [ "$state_off" != "$fsize" ]; then
+    fail "statusline_cap: expected state offset $fsize, got $state_off"
+    return
+  fi
+
+  # A new text message appended afterward still triggers normally.
+  append_user_text "$tr" "fresh message after bounded cold start"
+  WORKNOTE_MAX_SCAN_BYTES=524288 \
+    PATH="$FAKE_BIN:$BASE_PATH" WORKNOTE_CLAUDE_LOG_DIR="$clog" \
+    bash "$STATUSLINE" <<< "$(status_json "$sid" "$tr")" >/dev/null
+  if ! wait_for_count "$clog" 1; then
+    fail "statusline_cap: fresh message after bounded scan did not trigger generate.sh"
+    return
+  fi
+  wait_for_lock_clear "$NOTES/${sid}.lock" || true
+  pass "statusline_max_scan_bytes_bounded"
+}
+
+# ---------------------------------------------------------------------------
+# Test 9: Cold start on large file ending mid-write stays bounded & holds back
+# ---------------------------------------------------------------------------
+test_cold_start_partial_trailing_line() {
+  local sid="s_cold_part" tr="$WORK/cold_part.jsonl" clog="$LOG_DIR/cold_part" jqlog="$LOG_DIR/cold_part.jq"
+  mkdir -p "$clog"
+
+  local complete_bytes
+  complete_bytes=$(python3 - "$tr" <<'PY'
+import json, sys
+pad = json.dumps({
+    "type": "user",
+    "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_cp", "content": "p" * 900}]}
+}) + "\n"
+with open(sys.argv[1], "w") as f:
+    block = pad * 128
+    written = 0
+    while written < 10 * 1024 * 1024:
+        f.write(block)
+        written += len(block)
+    msg = json.dumps({"type": "user", "message": {"role": "user", "content": "complete message before partial write"}}) + "\n"
+    f.write(msg)
+    complete_end = f.tell()
+    f.write('{"type":"user","message":{"role":"user","content":"incomplete')
+print(complete_end)
+PY
+)
+
+  local t0 t1 elapsed_ms pred_bytes state_off
+  : > "$jqlog"
+  t0=$(now_ms)
+  WORKNOTE_MAX_SCAN_BYTES=524288 \
+    PATH="$SPY_BIN:$FAKE_BIN:$BASE_PATH" WORKNOTE_CLAUDE_LOG_DIR="$clog" \
+    WORKNOTE_JQ_LOG="$jqlog" WORKNOTE_JQ_CAPTURE_STDIN=1 \
+    bash "$STATUSLINE" <<< "$(status_json "$sid" "$tr")" >/dev/null
+  t1=$(now_ms)
+  elapsed_ms=$((t1 - t0))
+  if ! wait_for_count "$clog" 1; then
+    fail "cold_partial: complete message before partial trailing line did not trigger generate.sh"
+    return
+  fi
+  wait_for_lock_clear "$NOTES/${sid}.lock" || true
+
+  pred_bytes=$(awk '$1=="PREDICATE_BYTES"{s+=$2} END{print s+0}' "$jqlog")
+  local extract_bytes
+  extract_bytes=$(awk '$1=="EXTRACT_BYTES"{s+=$2} END{print s+0}' "$jqlog")
+  state_off=$(awk '{print $2}' "$NOTES/${sid}.state" 2>/dev/null || echo "missing")
+  if [ "$state_off" != "$complete_bytes" ]; then
+    fail "cold_partial: expected state offset $complete_bytes (holding back partial line), got $state_off"
+    return
+  fi
+  if [ "$pred_bytes" -gt 524288 ] || [ "$pred_bytes" -eq 0 ]; then
+    fail "cold_partial: statusline predicate bytes out of range ($pred_bytes, expected 1..524288)"
+    return
+  fi
+  if [ "$extract_bytes" -gt 524288 ] || [ "$extract_bytes" -eq 0 ]; then
+    fail "cold_partial: generate.sh extract bytes out of range ($extract_bytes, expected 1..524288)"
+    return
+  fi
+  if [ "$elapsed_ms" -ge 1000 ]; then
+    fail "cold_partial: cold start with partial trailing line took ${elapsed_ms}ms (>=1000ms)"
+    return
+  fi
+
+  # Also test a >64 KiB boundary alignment case: exact 65536-byte partial tail after '\n'.
+  local sid2="s_exact_lf" tr2="$WORK/exact_lf.jsonl" clog2="$LOG_DIR/exact_lf"
+  mkdir -p "$clog2"
+  local exact_end
+  exact_end=$(python3 - "$tr2" <<'PY'
+import json, sys
+with open(sys.argv[1], "w") as f:
+    f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "msg before 64k partial"}}) + "\n")
+    end = f.tell()
+    f.write("x" * 65536)
+print(end)
+PY
+)
+  PATH="$FAKE_BIN:$BASE_PATH" WORKNOTE_CLAUDE_LOG_DIR="$clog2" \
+    bash "$STATUSLINE" <<< "$(status_json "$sid2" "$tr2")" >/dev/null
+  wait_for_count "$clog2" 1 || { fail "cold_partial: exact 64k partial tail missed complete msg"; return; }
+  wait_for_lock_clear "$NOTES/${sid2}.lock" || true
+  local off2
+  off2=$(awk '{print $2}' "$NOTES/${sid2}.state" 2>/dev/null || echo "missing")
+  if [ "$off2" != "$exact_end" ]; then
+    fail "cold_partial: exact 64k partial tail expected offset $exact_end, got $off2"
+    return
+  fi
+
+  # And a file with no newline within WORKNOTE_MAX_SCAN_BYTES stays bounded at offset 0.
+  local sid3="s_nonewline" tr3="$WORK/nonewline.jsonl" clog3="$LOG_DIR/nonewline" jqlog3="$LOG_DIR/nonewline.jq"
+  mkdir -p "$clog3"
+  python3 - "$tr3" <<'PY'
+import sys
+with open(sys.argv[1], "w") as f:
+    f.write('{"type":"user","message":{"role":"user","content":"old"}}\n')
+    f.write("n" * (1024 * 1024))
+PY
+  : > "$jqlog3"
+  WORKNOTE_MAX_SCAN_BYTES=524288 \
+    PATH="$SPY_BIN:$FAKE_BIN:$BASE_PATH" WORKNOTE_CLAUDE_LOG_DIR="$clog3" \
+    WORKNOTE_JQ_LOG="$jqlog3" WORKNOTE_JQ_CAPTURE_STDIN=1 \
+    bash "$STATUSLINE" <<< "$(status_json "$sid3" "$tr3")" >/dev/null
+  sleep 0.1
+  local off3 pred3
+  off3=$(awk '{print $2}' "$NOTES/${sid3}.state" 2>/dev/null || echo "missing")
+  pred3=$(awk '$1=="PREDICATE_BYTES"{s+=$2} END{print s+0}' "$jqlog3")
+  if [ "$off3" != "0" ] || [ "$pred3" -ne 0 ] || [ "$(claude_count "$clog3")" -ne 0 ]; then
+    fail "cold_partial: no-newline tail expected offset=0 pred=0 count=0, got off=$off3 pred=$pred3 count=$(claude_count "$clog3")"
+    return
+  fi
+  pass "cold_start_partial_trailing_line"
+}
+
+# ---------------------------------------------------------------------------
+# Test 10: Malformed JSONL mid-delta / mid-chunk never drops subsequent turns
+# ---------------------------------------------------------------------------
+test_malformed_jsonl_recovery() {
+  local sid="s_mal" tr="$WORK/mal.jsonl" clog="$LOG_DIR/mal" out="$WORK/mal.md"
+  mkdir -p "$clog"
+  append_user_text "$tr" "Initial valid message"
+  PATH="$FAKE_BIN:$BASE_PATH" WORKNOTE_CLAUDE_LOG_DIR="$clog" \
+    bash "$STATUSLINE" <<< "$(status_json "$sid" "$tr")" >/dev/null
+  wait_for_count "$clog" 1 || { fail "malformed: initial trigger failed"; return; }
+  wait_for_lock_clear "$NOTES/${sid}.lock" || true
+
+  # Append a truncated JSON line, a valid non-object JSON line, and a valid user message.
+  printf '{"type":"user","broken\n' >> "$tr"
+  printf '123\n' >> "$tr"
+  append_user_text "$tr" "valid message after corrupt line"
+  PATH="$FAKE_BIN:$BASE_PATH" WORKNOTE_CLAUDE_LOG_DIR="$clog" \
+    bash "$STATUSLINE" <<< "$(status_json "$sid" "$tr")" >/dev/null
+  if ! wait_for_count "$clog" 2; then
+    fail "malformed: statusline.sh dropped valid message after malformed JSONL line"
+    return
+  fi
+  wait_for_lock_clear "$NOTES/${sid}.lock" || true
+
+  # Also test generate.sh with a malformed line and non-object line inside the trailing 256 KiB chunk.
+  local tr2="$WORK/mal_gen.jsonl" clog2="$LOG_DIR/mal_gen"
+  mkdir -p "$clog2"
+  python3 - "$tr2" <<'PY'
+import json, sys
+with open(sys.argv[1], "w") as f:
+    pad = json.dumps({
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_m", "content": "m" * 2000}]}
+    }) + "\n"
+    for _ in range(180):
+        f.write(pad)
+    f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "before corrupt"}}) + "\n")
+    f.write('{"type":"assistant","truncated\n')
+    f.write('[1,2,3]\n')
+    f.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "after corrupt one"}]}}) + "\n")
+    f.write(json.dumps({"type": "user", "message": {"role": "user", "content": "after corrupt two"}}) + "\n")
+PY
+  PATH="$FAKE_BIN:$BASE_PATH" WORKNOTE_CLAUDE_LOG_DIR="$clog2" \
+    bash "$GENERATE" "$tr2" "$out"
+
+  local ref="$WORK/mal_ref.txt" act="$WORK/mal_act.txt"
+  "$REAL_JQ" -Rr 'fromjson?
+    | select((type)=="object" and (.type=="user" or .type=="assistant"))
+    | (.message.content) as $c
+    | (if ($c|type)=="array" then ($c|map(select(.type=="text")|.text)|join(" ")) else ($c|tostring) end) as $t
+    | ($t|gsub("^[[:space:]]+|[[:space:]]+$";"")) as $t
+    | select(($t|length)>0)
+    | "\(.message.role): \($t)"' "$tr2" | tail -n 14 | tail -c 4000 > "$ref"
+  python3 - "$clog2/prompt.1" "$act" <<'PY'
+import sys
+body = open(sys.argv[1]).read().split("TRANSCRIPT:\n", 1)[1]
+open(sys.argv[2], "w").write(body)
+PY
+  if ! python3 - "$ref" "$act" <<'PY'
+import sys
+e = open(sys.argv[1], "rb").read().rstrip(b"\n")
+a = open(sys.argv[2], "rb").read().rstrip(b"\n")
+if e != a:
+    sys.stderr.write(f"exp={e!r}\nact={a!r}\n")
+    sys.exit(1)
+PY
+  then
+    fail "malformed: generate.sh dropped turns after malformed JSONL line"
+    return
+  fi
+  pass "malformed_jsonl_recovery"
+}
+
 test_idle_redraw
 test_tool_only_append
 test_partial_and_new_message
@@ -705,6 +963,9 @@ test_truncation_and_replacement
 test_concurrency_and_stale_lock
 test_generate_tiers_and_midfile_seek
 test_large_transcript_latency
+test_statusline_max_scan_bytes_bounded
+test_cold_start_partial_trailing_line
+test_malformed_jsonl_recovery
 
 printf '\nSUMMARY: %d passed, %d failed\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]
