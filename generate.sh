@@ -8,6 +8,25 @@
 set -u
 transcript="${1:-}"
 OUT="${2:-$HOME/.claude/worknote/notes/default.md}"
+LOCK="${3:-}"
+
+if [ -n "$LOCK" ]; then
+  if [ -d "$LOCK" ]; then
+    printf '%s\n' "$$" > "$LOCK/pid" 2>/dev/null || true
+  fi
+  cleanup_lock() {
+    if [ -d "$LOCK" ]; then
+      local owner=""
+      [ -f "$LOCK/pid" ] && read -r owner < "$LOCK/pid" 2>/dev/null || true
+      [ "$owner" = "$$" ] && rm -rf "$LOCK" 2>/dev/null || true
+    fi
+  }
+  trap cleanup_lock EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+fi
+
 [ -f "$transcript" ] || exit 0
 mkdir -p "$(dirname "$OUT")"
 
@@ -31,14 +50,79 @@ fi
 # Self-heal: a previously-leaked placeholder counts as "no BIG yet" so we regenerate.
 is_placeholder "$existing_big" && existing_big=""
 
+MAX_SCAN_BYTES="${WORKNOTE_MAX_SCAN_BYTES:-33554432}"  # 32 MiB bounded cap
+case "$MAX_SCAN_BYTES" in (""|*[!0-9]*) MAX_SCAN_BYTES=33554432;; esac
+[ "$MAX_SCAN_BYTES" -lt 262144 ] && MAX_SCAN_BYTES=262144
+
+file_size() {
+  stat -L -c '%s' "$1" 2>/dev/null || stat -L -f '%z' "$1" 2>/dev/null
+}
+
+JQ_EXTRACT='select(.type=="user" or .type=="assistant")
+  | (.message.content) as $c
+  | (if ($c|type)=="array" then ($c|map(select(.type=="text")|.text)|join(" ")) else ($c|tostring) end) as $t
+  | ($t|gsub("^[[:space:]]+|[[:space:]]+$";"")) as $t
+  | select(($t|length)>0)
+  | "\(.message.role): \($t)"'
+
 extract() { # $1=maxmsgs $2=maxchars
-  jq -r 'select(.type=="user" or .type=="assistant")
-         | (.message.content) as $c
-         | (if ($c|type)=="array" then ($c|map(select(.type=="text")|.text)|join(" ")) else ($c|tostring) end) as $t
-         | ($t|gsub("^[[:space:]]+|[[:space:]]+$";"")) as $t
-         | select(($t|length)>0)
-         | "\(.message.role): \($t)"' "$transcript" 2>/dev/null \
-    | tail -n "$1" | tail -c "$2"
+  local maxmsgs="$1" maxchars="$2"
+  local fsize
+  fsize=$(file_size "$transcript")
+  case "$fsize" in (""|*[!0-9]*) return 0;; esac
+  [ "$fsize" -eq 0 ] && return 0
+
+  local workdir
+  workdir=$(mktemp -d "${TMPDIR:-/tmp}/worknote-ext.XXXXXX") || return 0
+  trap 'rm -rf "$workdir"' EXIT
+
+  local end="$fsize" chunk=262144 scanned=0 total_lines=0 nchunks=0
+  local remaining step start slice_len aligned first_len read_len out_file lc
+
+  while [ "$end" -gt 0 ] && [ "$scanned" -lt "$MAX_SCAN_BYTES" ] && [ "$total_lines" -lt "$maxmsgs" ]; do
+    remaining=$((MAX_SCAN_BYTES - scanned))
+    step="$chunk"
+    [ "$step" -gt "$remaining" ] && step="$remaining"
+    start=$((end - step))
+    [ "$start" -lt 0 ] && start=0
+    slice_len=$((end - start))
+    aligned="$start"
+
+    if [ "$start" -gt 0 ]; then
+      first_len=$(tail -c +"$((start + 1))" "$transcript" 2>/dev/null | head -c "$slice_len" | head -n 1 | wc -c | tr -d ' ')
+      case "$first_len" in (""|*[!0-9]*) first_len="$slice_len";; esac
+      if [ "$first_len" -ge "$slice_len" ]; then
+        if [ "$step" -ge "$remaining" ]; then
+          break
+        fi
+        chunk=$((chunk * 2))
+        continue
+      fi
+      aligned=$((start + first_len))
+    fi
+
+    read_len=$((end - aligned))
+    nchunks=$((nchunks + 1))
+    out_file="$workdir/$nchunks"
+    tail -c +"$((aligned + 1))" "$transcript" 2>/dev/null | head -c "$read_len" \
+      | jq -r "$JQ_EXTRACT" 2>/dev/null > "$out_file"
+    lc=$(wc -l < "$out_file" | tr -d ' ')
+    case "$lc" in (""|*[!0-9]*) lc=0;; esac
+    total_lines=$((total_lines + lc))
+    scanned=$((scanned + read_len))
+    end="$aligned"
+    chunk=$((chunk * 2))
+  done
+
+  if [ "$nchunks" -gt 0 ]; then
+    local i="$nchunks"
+    while [ "$i" -ge 1 ]; do
+      cat "$workdir/$i"
+      i=$((i - 1))
+    done | tail -n "$maxmsgs" | tail -c "$maxchars"
+  fi
+  rm -rf "$workdir"
+  trap - EXIT
 }
 
 build_prompt() { # $1=convo  $2=allow_more(1/0)
@@ -117,5 +201,10 @@ fi
 now_out="${now_new:-$existing_now}"
 
 if [ -n "$big_out" ] || [ -n "$now_out" ]; then
-  printf '%s\n%s\n' "$big_out" "$now_out" > "$OUT"
+  tmp_out="${OUT}.$$"
+  if printf '%s\n%s\n' "$big_out" "$now_out" > "$tmp_out"; then
+    mv -f "$tmp_out" "$OUT"
+  else
+    rm -f "$tmp_out" 2>/dev/null || true
+  fi
 fi
